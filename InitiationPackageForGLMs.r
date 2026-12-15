@@ -69,7 +69,7 @@ gInvLogistic = function(x){
 # Logistic
 #
 
-gVarLogistic = function(mu){
+gVarLogistic = function(mu,eta){
   var= mu*(1-mu)
   return (var)
 }
@@ -133,7 +133,7 @@ gInvExponential = function(x){
 # Exponential
 #
 
-gVarExponential = function(mu){
+gVarExponential = function(mu,eta){
   var= mu^2
   return (var)
 }
@@ -179,9 +179,9 @@ gGaussian = gInvGaussian = function(x){
 
 
 
-gVarGaussian = function(x){
-  a = x
-  return (1)
+gVarGaussian = function(x,eta){
+  a = x/eta
+  return (1/eta)
 }
 
 #
@@ -207,7 +207,8 @@ gInvGaussianP = function(x){
 #
 
 glogLikeGaussian = function(y,x){
-  L = sum(-(y-x)^2)
+  sigmasq = sum((y-x)^2)/length(y)
+  L = sum(-(y-x)^2/(2*sigmasq)) -N/2*log(sigmasq)
   return (L)
 }
 
@@ -238,7 +239,7 @@ gInvPoisson = function(x){
 #
 
 
-gVarPoisson = function(mu){
+gVarPoisson = function(mu,eta){
   var = mu
   return (var)
 }

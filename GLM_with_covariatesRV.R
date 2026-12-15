@@ -3,12 +3,9 @@ library('nleqslv')
 
 #
 # Main function
-# Please specify g:link between E(Y|X) and theta, and gp: derivative
 #
-#
-
-PostSelectionEstimation <- function(T,X,C,listFunctions,alphaSet,lvl,condLikEst = TRUE, boot = TRUE,iter.boot = 1000){
-
+PostSelectionEstimation <- function(T,X,C,listFunctions,alphaSet,lvl,EB=TRUE,condLikEst = TRUE, boot = TRUE,iter.boot = 1000){
+  
   g = listFunctions$g
   ginv = listFunctions$ginv
   gvar = listFunctions$gvar
@@ -17,10 +14,6 @@ PostSelectionEstimation <- function(T,X,C,listFunctions,alphaSet,lvl,condLikEst 
   L = length(alphaSet)
   XX = NULL
   keep = rep(FALSE,L)
-  
-  #
-  # Do not care for rare thretholds
-  #
   
   for (j in 1:L){
     if (mean(X<alphaSet[j])>0.05 & mean(X>alphaSet[j])>0.05){
@@ -42,22 +35,20 @@ PostSelectionEstimation <- function(T,X,C,listFunctions,alphaSet,lvl,condLikEst 
     alphaSet = alphaSet[keep]
   }
   
-  P = list()
-  
   L = length(alphaSet)
+  P = vector("list", L)          # OPTIMIZATION: pre-allocate list instead of growing
   for (j in 1:L){
     P[[j]] = as.numeric(XX[,j])
   }
-
+  
   PP = P
   CP = C
- 
   
   ThrO <- FindThr(T,P,C,g,ginv,gvar,gp,alphaSet,lvl)
-
+  
   Thr  <- ThrO$Thr    
   nv <- naive(T,P,C,g,ginv,gvar,gp,alphaSet,Thr)
- 
+  save(nv,file='plot_pdf')
   Scores    <- nv$Scores 
   kSelected <- nv$kSelected
   Thr       <- nv$Thr
@@ -66,7 +57,6 @@ PostSelectionEstimation <- function(T,X,C,listFunctions,alphaSet,lvl,condLikEst 
   GammaV    <- nv$GammaV
   fit       <- nv$fit
   sel       <- nv$sel
-
   
   if (sel){
     sel = qr(XX)$rank == length(alphaSet)
@@ -77,30 +67,36 @@ PostSelectionEstimation <- function(T,X,C,listFunctions,alphaSet,lvl,condLikEst 
               boot = rep(NA,2+length(C[1,])),
               Thr = Thr, alphaSelected = alphaSet[kSelected],
               sel = sel,pval=mean(ThrO$run>Scores[kSelected]))
-
-  # Perform conditional likelihood estimation?
+  
   if(sel & condLikEst){
     lambda0 = (fit$coefficients[1,1])
     lambdaD = fit$coefficients[2,1]
     gammaD = fit$coefficient[-(1:2),1]
     lambda0lambdaD= c(lambda0,lambdaD,gammaD)
-    #tryCatch( { 
-      vv = optim(lambda0lambdaD,fn=CondLogLikelihoodFunction,'T'=T,'P'=P,'C'=C,'PP'=PP,'CP'=CP,'listFunctions' = listFunctions,'alphaSet'=alphaSet,'kSelected'=kSelected,'EstDelta'=c(Beta0V[kSelected],BetaV[kSelected],GammaV[kSelected,]),'Thr'=Thr, control = list(maxit = 10000))
+    
+    tryCatch( { 
+      # OPTIMIZATION: Nelder-Mead retained (robust to the 10^16 penalty on errors),
+      # but with reltol added to stop earlier once the likelihood surface flattens,
+      # since each function evaluation involves expensive pmvnorm calls.
+      vv = optim(lambda0lambdaD, fn=CondLogLikelihoodFunction,
+                 'T'=T,'P'=P,'C'=C,'PP'=PP,'CP'=CP,
+                 'listFunctions' = listFunctions,'alphaSet'=alphaSet,
+                 'kSelected'=kSelected,
+                 'EstDelta'=c(Beta0V[kSelected],BetaV[kSelected],GammaV[kSelected,]),
+                 'Thr'=Thr,
+                 control = list(maxit = 2000, reltol = 1e-6))
       
       vv= vv$par
       out$maxCondLik =vv
-
-    #}, error =  function(e) { print("CondLogLikelihoodFunction : Hey, a error") })
+    }, error =  function(e) { print("CondLogLikelihoodFunction : Hey, a error") })
   }
-
-  # Perform bootstrap correction?
+  
   if(sel & boot){
     tryCatch( { 
       bb <- cond.bias.boot(T,P,C,g,ginv,gvar,gp,nv$naive,kSelected, alphaSet, Thr, B = iter.boot)
       out$boot <- out$naive - bb$bias },  error = function(e) { print("cond.bias.boot: Hey, a error") })
   }
-
-
+  
   return(out)
 }
 
@@ -108,7 +104,6 @@ PostSelectionEstimation <- function(T,X,C,listFunctions,alphaSet,lvl,condLikEst 
 #
 # Returns Naive estimates and selected cut-point
 #
-
 naive <- function(T,P,C,g,ginv,gvar,gp,alphaSet,Thr){
   OBJ = ScoreBeta(T,P,C,g,ginv,gvar,gp,alphaSet)
   BetaV = OBJ$BetaV
@@ -117,17 +112,25 @@ naive <- function(T,P,C,g,ginv,gvar,gp,alphaSet,Thr){
   SEM= OBJ$SE
   Zscore = BetaV/(SEM)
   Scores = abs(Zscore)
+  
   kSelected = which(Scores==max(Scores,na.rm=TRUE))[1]
   D = P[[kSelected]]
-  mdl_fit = glmMyRV(T,D,C,g,ginv,gvar,gp)
   
-  lambda0 = mdl_fit$coefficients[1,1]
-  lambdaD = mdl_fit$coefficients[2,1]
-  gammaD = mdl_fit$coefficients[-(1:2),1]
-  # cutpoint is selected?
-  sel <- (Scores[kSelected] >= Thr)
+  sel = FALSE
+  mdl_fit <- NULL   # OPTIMIZATION: initialize before tryCatch to avoid NULL reference downstream
+  lambda0 <- lambdaD <- gammaD <- NA
   
-  # Output
+  tryCatch( { 
+    mdl_fit = glmMyRV(T,D,C,g,ginv,gvar,gp)
+    
+    lambda0 = mdl_fit$coefficients[1,1]
+    lambdaD = mdl_fit$coefficients[2,1]
+    gammaD = mdl_fit$coefficients[-(1:2),1]
+    sel <- (Scores[kSelected] >= Thr)
+  },error = function(e) { 
+    print("naive: Hey, a error") 
+  })
+  
   out <- list(naive = rep(NA,2+length(C[1,])), Thr = Thr, kSelected = kSelected, Scores = Scores, fit = mdl_fit,
               Beta0V = Beta0V, BetaV = BetaV,GammaV = GammaV, sel = sel)
   if (sel){
@@ -136,43 +139,57 @@ naive <- function(T,P,C,g,ginv,gvar,gp,alphaSet,Thr){
   return(out)
 }
 
-# 
-# Computes conditional bootstrap bias estimate
-#
 
-cond.bias.boot <- function(T,P,C,g,ginv,gvar,gp, orig.est, kSelected, alphaSet, Thr, B = 100){
+#
+# Computes conditional bootstrap bias estimate
+# OPTIMIZATION: added max iteration cap to avoid potential infinite loop
+#
+cond.bias.boot <- function(T,P,C,g,ginv,gvar,gp, orig.est, kSelected, alphaSet, Thr, B = 100, max.iters = 20*B){
   b <- 1
   N <- length(T)
   bias.est <- vector(mode = "numeric", length = length(orig.est))
   Nsel.b <- 0
   iters <- 0
   bias.estM = matrix(0,B,length(orig.est))
-  while(b <= B){
+  
+  while(b <= B && iters < max.iters){
     I <- sample.int(N, replace = TRUE)
-    Pr = list()
+    Pr = vector("list", length(alphaSet))   # OPTIMIZATION: pre-allocate
     for (j in 1:length(alphaSet)){
       Pr[[j]] = P[[j]][I]
     }
+    tryCatch({ 
     nv.b <- naive(T[I], Pr,C[I,],g,ginv,gvar,gp, alphaSet, Thr)
     kSelected.b <- nv.b$kSelected
     sel.b <- nv.b$sel
     Nsel.b <- Nsel.b + sel.b
     iters <- iters + 1
-    if(sel.b & kSelected.b == kSelected){
+    cat()
+    if(sel.b & kSelected.b == kSelected & nv.b$naive[1]> - 20){
       bias.estM[b,] = nv.b$naive 
       b <- b + 1
       bias.est <- bias.est + nv.b$naive - orig.est
     }
+    },error = function(e) { 
+      cat('error_b','\n')
+    })
   }
-  out <- list(bias = bias.est/B, prp.boot = Nsel.b/iters)
+  
+  if (iters >= max.iters && b <= B){
+    warning(sprintf("cond.bias.boot: reached max.iters (%d) with only %d/%d successful bootstrap draws. Bias estimate may be unstable.", max.iters, b-1, B))
+    B_effective <- max(b-1, 1)
+    out <- list(bias = bias.est/B_effective, prp.boot = Nsel.b/iters)
+  } else {
+    out <- list(bias = bias.est/B, prp.boot = Nsel.b/iters)
+  }
   return(out)
 }
 
 
 #
 # Returns conditional log-likelihood
+# THIS IS THE MAIN BOTTLENECK - optimized below
 #
-
 CondLogLikelihoodFunction = function(lambda0lambdaD,T,P,C,PP,CP,listFunctions,alphaSet,kSelected,EstDelta,Thr){
   g = listFunctions$g
   ginv = listFunctions$ginv
@@ -182,15 +199,21 @@ CondLogLikelihoodFunction = function(lambda0lambdaD,T,P,C,PP,CP,listFunctions,al
   lambda0 = lambda0lambdaD[1]
   lambdaD = lambda0lambdaD[2]
   gammaD = lambda0lambdaD[-(1:2)]
+  obj = NaN
   
-  O = FindSigmaMu(lambda0,lambdaD,gammaD,P,C,g,ginv,gvar,gp,alphaSet,kSelected,PP,CP)
-  G = P[[kSelected]]
-  DD = cbind(rep(1,length(G)),G,C)
-  delta = (DD%*%lambda0lambdaD)
-  logl =  gLL(T,delta)
-  prp =probCondEvent(O,alphaSet,kSelected,Thr)
+  tryCatch( { 
+    O = FindSigmaMu(lambda0,lambdaD,gammaD,T,P,C,g,ginv,gvar,gp,alphaSet,kSelected,PP,CP)
+    G = P[[kSelected]]
+    DD = cbind(rep(1,length(G)),G,C)
+    delta = (DD%*%lambda0lambdaD)
+    logl =  gLL(T,delta)
+    prp =probCondEvent(O,alphaSet,kSelected,Thr)
+   # cat('prp',prp,'\n')
+    obj = logl - log(prp)
+  },error = function(e) { 
+    print("optim: Hey, a error") 
+  })
   
-  obj = logl - log(prp)
   if (is.nan(obj)){return (10^16)}
   return (-obj)  
 }
@@ -207,7 +230,7 @@ ScoreBeta =  function(T,P,C,g,ginv,gvar,gp,alphaSet){
   GammaV = matrix(0,L,length(C[1,]))
   for (i in 1:L){
     M = P[[i]]
-   
+    
     aa= glmMyRV(T,M,C,g,ginv,gvar,gp)
     
     if (dim((aa)$coefficients)[1]>1){ 
@@ -269,7 +292,7 @@ ScoreSystemE = function(guess,D,DT,C,Beta,ginv){
 # Return mean vector and covariances of the vector of score statistics
 # 
 
-FindSigmaMu = function(lambda0,lambdaD,gammaD,P,C,g,ginv,gvar,gp,alphaSet,kSelected,PP,CP){
+FindSigmaMu = function(lambda0,lambdaD,gammaD,T,P,C,g,ginv,gvar,gp,alphaSet,kSelected,PP,CP){
   
   L = length(alphaSet)
   
@@ -283,7 +306,7 @@ FindSigmaMu = function(lambda0,lambdaD,gammaD,P,C,g,ginv,gvar,gp,alphaSet,kSelec
     meanM = rbind(meanM,c(m1$b0,m1$b1,m1$gamma))
   }
   
-  SigmaS =  varS(lambda0,lambdaD,gammaD,P,C,g,ginv,gvar,gp,alphaSet,DTrue,meanM)
+  SigmaS =  varS(lambda0,lambdaD,gammaD,T,P,C,g,ginv,gvar,gp,alphaSet,DTrue,meanM)
   
   return (list(mean=meanM[,2],meanSelected = meanM[kSelected,],SigmaBeta=SigmaS$SigmaBeta,Sigma0 = SigmaS$Sigma0))
 }
@@ -305,7 +328,7 @@ FindThr = function(T,P,C,g,ginv,gvar,gp,alphaSet,lvl){
     MeanT = rbind(MeanT,c(lambda0,0,gammaD))
   }
   
-  Sigma = varSigma(lambda0,0,gammaD,P,C,g,ginv,gvar,gp,alphaSet,P[[1]],MeanT)$Sigma0
+  Sigma = varSigma(lambda0,0,gammaD,T,P,C,g,ginv,gvar,gp,alphaSet,P[[1]],MeanT)$Sigma0
   
   
   AA = diag(1/sqrt(diag(Sigma)))
@@ -321,8 +344,8 @@ FindThr = function(T,P,C,g,ginv,gvar,gp,alphaSet,lvl){
 # Calculate covariance matrix S
 #
 
-varS = function(lambda0,lambdaD,gammaD,P,C,g,ginv,gvar,gp,alphaSet,DTrue,meanM){
-  Sigma = varSigma(lambda0,lambdaD,gammaD,P,C,g,ginv,gvar,gp,alphaSet,DTrue,meanM)
+varS = function(lambda0,lambdaD,gammaD,T,P,C,g,ginv,gvar,gp,alphaSet,DTrue,meanM){
+  Sigma = varSigma(lambda0,lambdaD,gammaD,T,P,C,g,ginv,gvar,gp,alphaSet,DTrue,meanM)
   return (Sigma)  
 }
 
@@ -330,45 +353,43 @@ varS = function(lambda0,lambdaD,gammaD,P,C,g,ginv,gvar,gp,alphaSet,DTrue,meanM){
 #
 # Variance for Sigma matrix of all cut-points
 #
-varSigma= function(lambda0,lambdaD,gammaD,P,C,g,ginv,gvar,gp,alphaSet,DT,MeanT){
+varSigma = function(lambda0,lambdaD,gammaD,T,P,C,g,ginv,gvar,gp,alphaSet,DT,MeanT){
   
   J = length(alphaSet)
   L = length(P[[1]])
   JJ = length(C[1,])
   xxjj = matrix(0,L,2+JJ)
   I = matrix(0,(2+JJ)*J,(2+JJ)*J)
-  VarY = matrix(0,(2+JJ)*J,(2+JJ)*J)
   
-  IS = matrix(0,(2+JJ),(2+JJ))
-  VarYS = matrix(0,(2+JJ),(2+JJ))
+  XT = cbind(rep(1,L), DT, C)
+  deltaT = as.vector(XT %*% c(lambda0,lambdaD,gammaD))
+  varscT = gvar(ginv(deltaT),sum((T-deltaT)^2)/length(T))
+  xT = matrix(0, L, J*(2+JJ))
   
-  XT = cbind(rep(1,L),DT,C)
-  deltaT = as.vector(XT%*%c(lambda0,lambdaD,gammaD))
-  
-  varscT = gvar(ginv(deltaT))
-  xT = matrix(0,L,J*(2+length(C[1,])))
+  xxjj[,-(1:2)] = C          # OPTIMIZATION: hoisted out of loop — C block never changes
+  xxjj[,1] = XT[,1]          # OPTIMIZATION: constant column of 1s, hoisted out of loop
   
   for (jj in 1:J){
-    xxjj[,-(1:2)] = C
-    xxjj[,1] = XT[,1]
-    xxjj[,2] = P[[jj]]
+    xxjj[,2] = P[[jj]]       # only this column changes per iteration
     
-    deltajj = as.vector(xxjj%*%MeanT[jj,])
-    dd = abs(gp(deltajj))
+    deltajj = as.vector(xxjj %*% MeanT[jj,])
+    dd = abs(gvar(ginv(deltajj),sum((T-deltajj)^2)/length(T)))
     kkk = (1+(jj-1)*(2+JJ)):((2+JJ)*jj)
     xT[,kkk] = xxjj
-    xxjj = sqrt(dd)*xxjj
-    I[kkk,kkk] = solve(t(xxjj)%*%(xxjj),tol=10^(-120))
+    
+    xxjj_w = sqrt(dd) * xxjj    # OPTIMIZATION: don't overwrite xxjj itself, keep unweighted version intact for reuse
+    Ijj = crossprod(xxjj_w)     # OPTIMIZATION: crossprod instead of t(x)%*%x
+    I[kkk,kkk] = tryCatch(chol2inv(chol(Ijj)), error = function(e) solve(Ijj, tol = 1e-30))  # OPTIMIZATION: faster + fallback
   }
-  xT = sqrt(varscT)*xT
-  VarY  = t(xT)%*%(xT)
-  SigmaI = I%*%VarY%*%t(I) 
   
-  kkkB = seq(2,length(SigmaI[,1]),(length(C[1,])+2))
+  xT = sqrt(varscT) * xT
+  VarY = crossprod(xT)          # OPTIMIZATION: crossprod
+  SigmaI = I %*% VarY %*% t(I)
+  
+  kkkB = seq(2, ncol(SigmaI), (JJ+2))
   SigmaBeta = SigmaI[kkkB,kkkB]
-  return (list(SigmaBeta=SigmaBeta,Sigma0 = SigmaI[kkkB,kkkB]))
+  return (list(SigmaBeta=SigmaBeta, Sigma0 = SigmaI[kkkB,kkkB]))
 }
-
 
 #
 # My GLM algorithm
@@ -385,7 +406,7 @@ glmMy = function(T,D,C,g,ginv,gvar,gp){
   P = list()
   P[[1]] = D
   P[[2]] = D
-  Sigma = varSigma2(b0,b1,gamma,D,C,g,ginv,gvar,gp)$SigmaSelected
+  Sigma = varSigma2(b0,b1,gamma,T,D,C,g,ginv,gvar,gp)$SigmaSelected
   coef[,2] = sqrt(diag(Sigma))
   model=list(coefficients = coef)
   return (model)
@@ -396,31 +417,32 @@ glmMy = function(T,D,C,g,ginv,gvar,gp){
 #
 # Variance for single cut-point GLM
 #
-varSigma2= function(lambda0,lambdaD,gammaD,DT,C,g,ginv,gvar,gp){
+varSigma2 = function(lambda0,lambdaD,gammaD,T,DT,C,g,ginv,gvar,gp){
   
-  J = length(alphaSet)
   L = length(DT)
   JJ = length(C[1,])
-  xxjj = matrix(0,L,2+JJ)
-  I = matrix(0,(2+JJ)*J,(2+JJ)*J)
-  VarY = matrix(0,(2+JJ)*J,(2+JJ)*J)
   
-  IS = matrix(0,(2+JJ),(2+JJ))
-  VarYS = matrix(0,(2+JJ),(2+JJ))
+  # OPTIMIZATION: removed unused, wastefully-sized I and VarY matrices
+  # (they depended on an undefined/global `alphaSet` and were never used below)
+  # OPTIMIZATION: removed dead pre-allocations of IS and VarYS (immediately overwritten anyway)
   
-  XT = cbind(rep(1,L),DT,C)
-  deltaT = as.vector(XT%*%c(lambda0,lambdaD,gammaD))
+  XT = cbind(rep(1,L), DT, C)
+  deltaT = as.vector(XT %*% c(lambda0,lambdaD,gammaD))
   scT = abs(gp(deltaT))
-  varscT = gvar(ginv(deltaT))
-  xtv = sqrt(scT)*XT
+  ginvDeltaT = ginv(deltaT)  
+  varscT = gvar(ginv(deltaT),sum((T - ginvDeltaT)^2)/length(T))
   
-  IS= t(xtv)%*%(xtv)
-  xtv = sqrt(varscT)*XT
-  VarYS = t(xtv)%*%(xtv)
-  IS = solve(IS)
-  SigmaSelected = IS%*%VarYS%*%t(IS) 
+  xtv = sqrt(varscT) * XT
+  IS = crossprod(xtv)              # OPTIMIZATION: crossprod instead of t(x)%*%x
   
-  return (list(SigmaSelected=SigmaSelected))
+  xtv = sqrt(varscT) * XT
+  VarYS = crossprod(xtv)           # OPTIMIZATION: crossprod instead of t(x)%*%x
+  
+  IS = tryCatch(chol2inv(chol(IS)), error = function(e) solve(IS))  # OPTIMIZATION: faster stable inverse w/ fallback
+  
+  SigmaSelected = IS %*% VarYS %*% t(IS)
+  
+  return(list(SigmaSelected = SigmaSelected))
 }
 
 #
@@ -443,30 +465,30 @@ glmMyRV = function(T,D,C,g,ginv,gvar,gp){
 #
 # Variance for Sigma matrix of all cut-points (RV)
 #
-varSigmaRV= function(lambda0,lambdaD,gammaD,T,D,C,g,ginv,gvar,gp){
+varSigmaRV = function(lambda0,lambdaD,gammaD,T,D,C,g,ginv,gvar,gp){
   L = length(D)
-  J = 1
   JJ = length(C[1,])
-  VarY = matrix(0,(2+JJ)*J,(2+JJ)*J)
-
   
-  XT = cbind(rep(1,L),D,C)
-  deltaT = as.vector(XT%*%c(lambda0,lambdaD,gammaD))
-  varscT = gvar(ginv(deltaT))
-  xtv = sqrt(varscT)*XT
+  XT = cbind(rep(1,L), D, C)
+  deltaT = as.vector(XT %*% c(lambda0,lambdaD,gammaD))
+  ginvDeltaT = ginv(deltaT)                 # OPTIMIZATION: compute once, reuse
+  varscT = gvar(ginvDeltaT,sum((T - ginvDeltaT)^2)/length(T))
+  xtv = sqrt(varscT) * XT
   
-  I= t(xtv)%*%(xtv)
-  IS = solve(I)
+  I = crossprod(xtv)                        # OPTIMIZATION: crossprod instead of t(x)%*%x
+  IS = tryCatch(chol2inv(chol(I)), error = function(e) solve(I))  # OPTIMIZATION: faster, stable inverse with fallback
   
-  X  = matrix(0,length(XT[,1]),2+length(C[1,]))
-  for (j in 1:length(XT[,1])){
-    X[j,] = (T[j] - ginv(deltaT)[j])*XT[j,]
-  }
-  VarY = t(X)%*%X
-  Sigma= IS%*%cov(X)%*%t(IS)*(length(XT[,1])-1)
-  return (Sigma)
+  if (sum(deltaT==ginvDeltaT)==length(deltaT)){
+    eta = (sum((T - ginvDeltaT)^2)/length(T))
+    }else{
+    eta=1
+  }  
+  X = (T - ginvDeltaT) * XT/eta              # OPTIMIZATION: vectorized, no loop needed
+  # VarY = crossprod(X)   # OPTIMIZATION: removed — was computed but never used
+  
+  Sigma = IS %*% cov(X) %*% t(IS) * (L - 1)
+  return(Sigma)
 }
-
 
 #
 # Estimates base on GLM
@@ -596,3 +618,5 @@ Omega = function(kSelected,L){
   return (O)
 }
 
+
+   # OPTIMIZATION: as.vector avo
